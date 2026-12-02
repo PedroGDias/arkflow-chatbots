@@ -50,7 +50,18 @@ export interface CatalogItem {
   category_type: "product" | "service";
 }
 
-function toCatalogItem(row: any): CatalogItem {
+/** The columns every catalog read selects, as PostgREST returns them. */
+interface TariffRow {
+  id: number;
+  name: string;
+  description: string | null;
+  base_price: number | string;
+  currency: string;
+  unit: string | null;
+  category: string | null;
+}
+
+function toCatalogItem(row: TariffRow): CatalogItem {
   return {
     id: row.id,
     name: row.name,
@@ -63,6 +74,29 @@ function toCatalogItem(row: any): CatalogItem {
   };
 }
 
+/** Longer than this is not a search, and the pattern is user-influenced text. */
+const MAX_QUERY_LENGTH = 100;
+
+/**
+ * Builds one safe operand for PostgREST's `or=(…)` grammar.
+ *
+ * Interpolating raw text here let the query restructure the filter: `,` starts a
+ * new condition and `.` separates column/operator/value, so a query like
+ * `a,active.eq.false` used to rewrite the expression. Two layers of escaping:
+ *
+ *   1. LIKE metacharacters, so a user's `%` matches a literal percent sign
+ *      instead of everything.
+ *   2. PostgREST's double-quoted-value form, which is what makes `,` `.` `(` `)`
+ *      inert. Quoting is applied second on purpose — it re-escapes the
+ *      backslashes layer 1 introduced, and PostgREST unescapes them back to
+ *      single backslashes before Postgres sees the pattern.
+ */
+function ilikeOperand(column: string, query: string): string {
+  const likeSafe = query.slice(0, MAX_QUERY_LENGTH).replace(/[\\%_]/g, (ch) => `\\${ch}`);
+  const quoted = likeSafe.replace(/["\\]/g, (ch) => `\\${ch}`);
+  return `${column}.ilike."%${quoted}%"`;
+}
+
 export async function searchCatalog(
   query: string,
   type?: "product" | "service"
@@ -73,11 +107,11 @@ export async function searchCatalog(
     .select("id, name, description, base_price, currency, unit, category")
     .eq("client_id", clientId())
     .eq("active", true)
-    .or(`name.ilike.%${query}%,description.ilike.%${query}%`)
+    .or([ilikeOperand("name", query), ilikeOperand("description", query)].join(","))
     .limit(10);
 
   if (error) throw error;
-  let items: CatalogItem[] = (data ?? []).map(toCatalogItem);
+  let items: CatalogItem[] = ((data ?? []) as TariffRow[]).map(toCatalogItem);
   if (type) items = items.filter((i: CatalogItem) => i.category_type === type);
   return items;
 }
@@ -93,7 +127,7 @@ export async function listItemsByCategory(categorySlug: string): Promise<Catalog
     .limit(10);
 
   if (error) throw error;
-  return (data ?? []).map(toCatalogItem);
+  return ((data ?? []) as TariffRow[]).map(toCatalogItem);
 }
 
 export async function listCategories(): Promise<{ slug: string; name: string; type: string }[]> {
@@ -110,7 +144,7 @@ export async function getItemDetails(itemId: number): Promise<CatalogItem | null
     .single();
 
   if (error) return null;
-  return toCatalogItem(data);
+  return toCatalogItem(data as TariffRow);
 }
 
 export async function findOrCreateCustomer(phoneNumber: string): Promise<number> {
@@ -186,6 +220,15 @@ export interface OrderView {
   items: Array<{ item_id: number; name: string; quantity: number; unit_price: number; line_total: number }>;
 }
 
+/** One `quote_services` line as PostgREST returns it. */
+interface QuoteLineRow {
+  tariff_id: number;
+  itinerary: string | null;
+  qty: number | string;
+  unit_price: number | string;
+  line_total: number | string;
+}
+
 async function loadQuote(quoteId: number): Promise<OrderView> {
   const supabase = getErpClient();
 
@@ -208,7 +251,7 @@ async function loadQuote(quoteId: number): Promise<OrderView> {
     status: quote.status as string,
     currency: quote.currency as string,
     total: Number(quote.total),
-    items: (lines ?? []).map((row: any) => ({
+    items: ((lines ?? []) as QuoteLineRow[]).map((row) => ({
       item_id: row.tariff_id,
       name: row.itinerary ?? "Item",
       quantity: Number(row.qty),

@@ -1,3 +1,5 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
+
 const GRAPH_API_VERSION = "v21.0";
 
 function env(name: string): string {
@@ -113,7 +115,38 @@ export function verifyWebhookSubscription(
   return null;
 }
 
+export type SignatureVerdict = "valid" | "invalid" | "not_configured";
+
+/**
+ * Checks Meta's `X-Hub-Signature-256` against the *raw* request body.
+ *
+ * Without this the webhook will act on any payload that reaches the URL, and
+ * `from` is attacker-chosen — so the phone-number allowlist is no defence at
+ * all: a forged request naming an allowed number makes the bot answer strangers
+ * and write orders. The signature is the only thing that proves Meta sent it.
+ *
+ * Must hash the bytes exactly as received. Re-serializing the parsed JSON
+ * produces a different byte string (key order, whitespace, unicode escapes) and
+ * every signature would fail.
+ */
+export function verifyWebhookSignature(
+  rawBody: string,
+  signatureHeader: string | null
+): SignatureVerdict {
+  const appSecret = process.env.WHATSAPP_APP_SECRET;
+  if (!appSecret) return "not_configured";
+  if (!signatureHeader?.startsWith("sha256=")) return "invalid";
+
+  const provided = Buffer.from(signatureHeader.slice("sha256=".length), "hex");
+  const expected = createHmac("sha256", appSecret).update(rawBody, "utf8").digest();
+
+  // timingSafeEqual throws on a length mismatch; a truncated header is simply invalid.
+  if (provided.length !== expected.length) return "invalid";
+  return timingSafeEqual(provided, expected) ? "valid" : "invalid";
+}
+
 interface WhatsAppWebhookMessage {
+  id: string;
   from: string;
   type: string;
   text?: { body: string };
@@ -135,10 +168,24 @@ interface WhatsAppWebhookPayload {
   }>;
 }
 
-export type IncomingMessage =
-  | { from: string; kind: "text"; text: string }
-  | { from: string; kind: "audio"; mediaId: string }
-  | { from: string; kind: "interactive"; replyId: string; replyTitle: string };
+/**
+ * `id` is Meta's own message id (`wamid.…`). It is the webhook's idempotency
+ * key: Meta re-delivers a message whenever it doesn't see a timely 200, and
+ * without the id there is no way to tell a retry from a new message.
+ */
+interface IncomingMessageBase {
+  id: string;
+  from: string;
+}
+
+export type IncomingMessage = IncomingMessageBase &
+  (
+    | { kind: "text"; text: string }
+    | { kind: "audio"; mediaId: string }
+    | { kind: "interactive"; replyId: string; replyTitle: string }
+    /** Anything the bot can't read (image, document, sticker, location, …). */
+    | { kind: "unsupported"; mediaType: string }
+  );
 
 export function extractIncomingMessages(payload: WhatsAppWebhookPayload): IncomingMessage[] {
   const messages: IncomingMessage[] = [];
@@ -146,20 +193,29 @@ export function extractIncomingMessages(payload: WhatsAppWebhookPayload): Incomi
   for (const entry of payload.entry ?? []) {
     for (const change of entry.changes ?? []) {
       for (const message of change.value?.messages ?? []) {
+        // Without an id we can't dedupe, and processing it risks answering the
+        // same message twice on a retry. Dropping it is the safer failure.
+        if (!message.id || !message.from) continue;
+        const base = { id: message.id, from: message.from };
+
         if (message.type === "text" && message.text) {
-          messages.push({ from: message.from, kind: "text", text: message.text.body });
+          messages.push({ ...base, kind: "text", text: message.text.body });
         } else if (message.type === "audio" && message.audio) {
-          messages.push({ from: message.from, kind: "audio", mediaId: message.audio.id });
+          messages.push({ ...base, kind: "audio", mediaId: message.audio.id });
         } else if (message.type === "interactive" && message.interactive) {
           const reply = message.interactive.button_reply ?? message.interactive.list_reply;
           if (reply) {
             messages.push({
-              from: message.from,
+              ...base,
               kind: "interactive",
               replyId: reply.id,
               replyTitle: reply.title,
             });
           }
+        } else {
+          // Surfaced rather than dropped: silently ignoring a photo leaves the
+          // contact staring at a chat that never answers.
+          messages.push({ ...base, kind: "unsupported", mediaType: message.type });
         }
       }
     }
